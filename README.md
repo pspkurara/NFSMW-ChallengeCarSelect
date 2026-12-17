@@ -5,13 +5,9 @@
 In the Challenge Series of NFS Most Wanted every event comes with its own car, and you can't change it. This mod lets you drive the
 events with any car you can use in Custom Race.
 
-When you confirm an event, the game no longer starts the race right away. It opens the same car select as Custom Race, with the same
-camera. The event's own car is in an extra list called "Challenge Series", and it is selected when the screen opens, so if you just
-press accept you race with the original car as before. Press up and down to go through the lists: Challenge Series, Stock, Career,
-My Cars and Bonus. Pick a car and accept, and the event starts with that car. Back takes you to the Challenge Series again.
-
-The car you pick in the other lists is remembered as your Custom Race car, the same as when you pick it in Custom Race. The event's
-own car is not: if you race with it, your Custom Race car stays as it was.
+When you confirm an event, the game no longer starts the race right away. It opens the same car select as Custom Race. The event's
+own car is in an extra list called "Challenge Series", and it is selected when the screen opens. After that, you can select your
+preferred vehicle—just as you would for a custom race—and proceed directly to enter the challenge.
 
 It works on speed.exe 1.3 only (the 32-bit PC executable) and it does not change any game file or your save.
 
@@ -26,59 +22,17 @@ It works on speed.exe 1.3 only (the 32-bit PC executable) and it does not change
 2. Run `speed.exe`.
 3. Enjoy!
 
-## Settings
+The mod will function even without an .ini file (the default settings are: no logging, and plugins enabled).
 
-Everything is in `NFSMWChallengeCarSelect.ini`. Keys of `[Main]`:
+## More
 
-| Key | What it does |
-|---|---|
-| `Enabled` | 0 = the mod does nothing, and the Challenge Series works as in the game |
-| `Log` | 1 = write `NFSMWChallengeCarSelect.log` next to the INI |
-
-## Things to know
-
-- The event's goal stays the same. With a faster car most events get easier, and a win counts like any other win.
-- The car select only shows the cars Custom Race lets you use. Locked cars stay locked.
-- The game keeps the Challenge Series cars out of your car list. For the car select the mod adds the event's car to the list while
-  the screen is open and removes it before the race loads, so it is never saved. If a mod already put it in the list (for example
-  the preset car options of Extra Options), the mod leaves it there.
-- The Freeze Car hack of Extra Options also changes the Challenge Series car. Turn it off while you use this mod.
-- Other mods that hook the same screens or game functions can conflict with this one.
-
-## How it works
-
-The mod hooks the Challenge Series screen (`UIQRChallengeSeries`) and the Custom Race car select (`UIQRCarSelect`). When the event is
-confirmed it sets the event up as the next race, the way the game does, and opens `Car_Select.fng` instead of starting the race.
-
-The garage camera for a screen comes from the game mode, so while the car select is open the mod switches the front end to the Custom
-Race mode, and switches it back when you leave. That gives the same camera as Custom Race.
-
-The extra list uses a filter value the game does not use. The Challenge Series cars in the game data have no name or logo of their
-own (they show "temp"), so the mod gives the event's car the name and logo of the same car from the Stock list.
-
-If you pick another car, the mod tells the game that this event has no fixed car, and the game then takes the Custom Race car, which
-is the one you picked.
-
-## Build
-
-You need CMake 3.20 or newer and a C++20 compiler for 32-bit Windows (the Visual Studio Build Tools are enough). MinHook is in `vendor/`.
-
-```
-cmake -S . -B build -A Win32
-cmake --build build --config Release
-```
-
-The ASI is `build/Release/NFSMWChallengeCarSelect.asi`. The default INI is the `NFSMWChallengeCarSelect.ini` of this folder, built
-into the ASI. If the INI is missing, the mod writes this one next to itself.
-
-## Changelog
-
-See `CHANGELOG.md`.
+The settings, things to know, how it works and how to build it are in [documents/Details.md](documents/Details.md). The changes are in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Credits
 
-MinHook by Tsuda Kageyu (2-clause BSD), see `THIRD_PARTY_NOTICES.md`. This is a fan-made mod. I have no connection with Electronic
-Arts. Need for Speed and Most Wanted belong to Electronic Arts.
+MinHook by Tsuda Kageyu (2-clause BSD). This is a fan-made mod. I have no connection with Electronic Arts. Need for Speed and Most
+Wanted belong to Electronic Arts.
 
 ## License
 
