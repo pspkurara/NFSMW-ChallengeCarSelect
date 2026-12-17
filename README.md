@@ -13,7 +13,9 @@ My Cars and Bonus. Pick a car and accept, and the event starts with that car. Ba
 The car you pick in the other lists is remembered as your Custom Race car, the same as when you pick it in Custom Race. The event's
 own car is not: if you race with it, your Custom Race car stays as it was.
 
-It works on speed.exe 1.3 only (the 32-bit PC executable) and it does not change any game file or your save.
+It works on speed.exe 1.3 only (the 32-bit PC executable) and does not edit the game executable or save files directly.
+
+See the [selection rules and acceptance checks](documents/Selection.md) for the event, garage and Back behavior.
 
 ## Requirement
 
