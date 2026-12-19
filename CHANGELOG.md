@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- The car select now opens even when the save's car stable is full (200 cars). The event car borrows the place of one
+  hidden Challenge Series vehicle (police car, taxi and so on, which no car list shows) and gives it back afterwards.
+  Before, the event just started with its own car.
+
 ## 1.0.0 - 2026-12-17
 
 First release.

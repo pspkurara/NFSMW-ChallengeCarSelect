@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdarg>
+#include <cstring>
 #include <string>
 #include "MinHook.h"
 
@@ -86,6 +87,9 @@ constexpr uintptr_t kRecHandle = 0x0, kRecFEKey = 0x4, kRecVehicle = 0x8, kRecFi
 // car lists (the filter bits of a car record)
 constexpr uint32_t kListStock = 0x01, kListCareer = 0x02, kListMyCars = 0x04, kListBonus = 0x08, kListPreset = 0x10;
 constexpr uint32_t kListChallenge = 0x80;  // not used by the game
+constexpr uint32_t kListsShown = kListStock | kListCareer | kListMyCars | kListBonus | kListPreset;
+constexpr uint32_t kCareerStartHandle = 0x12345678;  // the career start car (FEPlayerCarDB::Default)
+constexpr uintptr_t kRecCustomization = 0x10, kRecCareer = 0x11;
 constexpr uint32_t kListCycle[] = {kListChallenge, kListStock, kListCareer, kListMyCars, kListBonus};
 
 constexpr uint32_t kInvalidHandle = 0xFFFFFFFF;
@@ -182,12 +186,61 @@ struct {
     uint32_t savedMode = 0;       // the game mode from before the switch
 } s;
 
+// A full car stable (200 records) has no room for the challenge car. Then one record that no car list shows is lent
+// for it: the stable holds such records for the Challenge Series vehicles (police cars, taxi, garbage truck...) in a
+// debug list. Its bytes are kept here and put back in the same place when the challenge car record goes.
+struct {
+    bool lent = false;
+    int index = -1;
+    uint8_t bytes[kCarRecordSize] = {};
+} g_lent;
+
+uint8_t* RecordAt(void* stable, int i) { return static_cast<uint8_t*>(stable) + i * kCarRecordSize; }
+
+bool LendHiddenRecord(void* stable) {
+    const uint32_t current = *QuickRaceSlot(0);
+    for (int i = kCarRecords - 1; i >= 0; --i) {
+        uint8_t* rec = RecordAt(stable, i);
+        const uint32_t handle = At<uint32_t>(rec, kRecHandle);
+        if (handle == kInvalidHandle || handle == kCareerStartHandle || handle == current) continue;
+        if (At<uint32_t>(rec, kRecFilter) & 0xFFFF & kListsShown) continue;
+        if (rec[kRecCustomization] != 0xFF || rec[kRecCareer] != 0xFF) continue;
+        std::memcpy(g_lent.bytes, rec, kCarRecordSize);
+        g_lent.index = i;
+        g_lent.lent = true;
+        At<uint32_t>(rec, kRecHandle) = kInvalidHandle;
+        Log("car stable is full, lending hidden record %d (handle %08X, vehicle %08X)", i, handle, At<uint32_t>(rec, kRecVehicle));
+        return true;
+    }
+    return false;
+}
+
+void ReturnHiddenRecord() {
+    if (!g_lent.lent) return;
+    g_lent.lent = false;
+    void* stable = Stable(0);
+    uint8_t* rec = RecordAt(stable, g_lent.index);
+    if (At<uint32_t>(rec, kRecHandle) != kInvalidHandle) {
+        // Should not happen: the challenge car took this place and is gone again. Find another free place.
+        rec = nullptr;
+        for (int i = 0; i < kCarRecords && !rec; ++i)
+            if (At<uint32_t>(RecordAt(stable, i), kRecHandle) == kInvalidHandle) rec = RecordAt(stable, i);
+    }
+    if (!rec) {
+        Log("no place to put back hidden record %08X", *reinterpret_cast<uint32_t*>(g_lent.bytes));
+        return;
+    }
+    std::memcpy(rec, g_lent.bytes, kCarRecordSize);
+    Log("put back hidden record %08X", *reinterpret_cast<uint32_t*>(g_lent.bytes));
+}
+
 // Removes the challenge car record this mod made, once nothing uses it any more.
 void RemoveOwnRecord() {
     if (!s.removePending) return;
     s.removePending = false;
     bool ok = reinterpret_cast<bool(__thiscall*)(void*, uint32_t, uint32_t, bool)>(kDeleteCar)(Stable(0), s.handle, kListPreset, false);
     Log("removed the challenge car record %08X: %d", s.handle, ok);
+    ReturnHiddenRecord();
 }
 
 uint32_t List(void* screen) { return At<uint32_t>(screen, kFilter) & 0xFFFF; }
@@ -267,8 +320,16 @@ bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t 
     void* stable = Stable(0);
     bool own = false;
     if (!CarRecord(stable, handle)) {
-        void* rec = reinterpret_cast<void*(__thiscall*)(void*, const char*)>(kCreatePresetCar)(stable, preset);
-        reinterpret_cast<void(__cdecl*)()>(kUpgradesFlush)();
+        auto create = [&]() {
+            void* r = reinterpret_cast<void*(__thiscall*)(void*, const char*)>(kCreatePresetCar)(stable, preset);
+            reinterpret_cast<void(__cdecl*)()>(kUpgradesFlush)();
+            return r;
+        };
+        void* rec = create();
+        if (!rec && LendHiddenRecord(stable)) {
+            rec = create();
+            if (!rec) ReturnHiddenRecord();
+        }
         if (!rec) {
             Log("no free car record for %s, keeping the game's flow", preset);
             return false;
