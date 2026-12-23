@@ -31,6 +31,7 @@ constexpr uintptr_t kForceCar = 0x905E2C;        // UIQRCarSelect::ForceCar
 constexpr uintptr_t kChallengeNotify = 0x7AE680;      // UIQRChallengeSeries::NotificationMessage
 constexpr uintptr_t kChallengeSetup = 0x7AE950;       // UIQRChallengeSeries::Setup
 constexpr uintptr_t kArrayScrollerNotify = 0x5A58B0;  // ArrayScrollerMenu::NotificationMessage
+constexpr uintptr_t kSetInitialPosition = 0x593560;   // ArrayScroller::SetInitialPosition(index)
 constexpr uintptr_t kCarSelectNotify = 0x7C1770;      // UIQRCarSelect::NotificationMessage
 constexpr uintptr_t kCarSelectSetup = 0x7C2780;       // UIQRCarSelect::Setup
 constexpr uintptr_t kRefreshCarList = 0x7BF7B0;       // UIQRCarSelect::RefreshCarList
@@ -61,6 +62,16 @@ constexpr uintptr_t kFEManagerGet = 0x516E10;         // FEManager::Get
 constexpr uintptr_t kGameMalloc = 0x652AD0;           // the game's malloc
 constexpr uintptr_t kGameFree = 0x652B00;             // the game's free
 
+// UIQRChallengeSeries members
+constexpr uintptr_t kScroller = 0x2C;      // ArrayScroller (a base class): the event list
+// ArrayScroller members
+constexpr uintptr_t kScrollerData = 0x10;     // bList of ArrayDatum: head, tail
+constexpr uintptr_t kScrollerCurrent = 0x18;  // ArrayDatum*
+constexpr size_t kScrollerRefreshHeader = 2;  // virtual function index
+// ChallengeDatum members
+constexpr uintptr_t kDatumNode = 0x4;      // list node: next, prev
+constexpr uintptr_t kDatumRace = 0x18;     // GRaceParameters*
+
 // UIQRCarSelect members
 constexpr uintptr_t kPackageName = 0x10;   // const char* (MenuScreen)
 constexpr uintptr_t kCarList = 0x2C;       // bTList<SelectableCar>: head, tail
@@ -90,11 +101,13 @@ constexpr uint32_t kListChallenge = 0x80;  // not used by the game
 constexpr uint32_t kListsShown = kListStock | kListCareer | kListMyCars | kListBonus | kListPreset;
 constexpr uint32_t kCareerStartHandle = 0x12345678;  // the career start car (FEPlayerCarDB::Default)
 constexpr uintptr_t kRecCustomization = 0x10, kRecCareer = 0x11;
+constexpr int kGameLists = 4;              // Stock, Career, My Cars, Bonus: list i has the filter bit 1 << i
 constexpr uint32_t kListCycle[] = {kListChallenge, kListStock, kListCareer, kListMyCars, kListBonus};
 
 constexpr uint32_t kInvalidHandle = 0xFFFFFFFF;
 
 // messages and hashes
+constexpr uint32_t kMsgButtonPressed = 0x0C407210;
 constexpr uint32_t kMsgDialogYes = 0xD05FC3A3;
 constexpr uint32_t kMsgExitComplete = 0xE1FDE1D1;
 constexpr uint32_t kMsgPadBack = 0x911AB364;
@@ -129,6 +142,7 @@ void RefreshHeader(void* screen) { reinterpret_cast<void(__thiscall*)(void*)>(kR
 
 std::wstring g_dir;  // the folder of the ASI, with a trailing slash
 bool g_enabled = true;
+bool g_skipConfirm = true;
 bool g_log = false;
 
 // NFSMWChallengeCarSelect.ini of the source tree, written when the INI is missing
@@ -168,6 +182,7 @@ void LoadSettings() {
         }
     }
     g_enabled = ReadInt(ini, L"Enabled", 1) != 0;
+    g_skipConfirm = ReadInt(ini, L"SkipConfirm", 1) != 0;
     g_log = ReadInt(ini, L"Log", 0) != 0;
 }
 
@@ -184,7 +199,15 @@ struct {
     uint32_t overrideEvent = 0;   // the event that useOwnCar is for
     bool modeSwitched = false;    // the front end is in Custom Race mode while the car select is open
     uint32_t savedMode = 0;       // the game mode from before the switch
+    void* screen = nullptr;       // the car select screen opened for a challenge, until it is destroyed
 } s;
+
+// The last selections. The game forgets them with the screen, so they are kept here until the game is closed.
+struct {
+    uint32_t event = 0;           // the last selected event of the Challenge Series
+    uint32_t cars[kGameLists] = {kInvalidHandle, kInvalidHandle, kInvalidHandle, kInvalidHandle};  // by list
+    uint32_t customRaceCar = kInvalidHandle;  // the Custom Race car when the car select was last opened
+} g_last;
 
 // A full car stable (200 records) has no room for the challenge car. Then one record that no car list shows is lent
 // for it: the stable holds such records for the Challenge Series vehicles (police cars, taxi, garbage truck...) in a
@@ -246,6 +269,35 @@ void RemoveOwnRecord() {
 uint32_t List(void* screen) { return At<uint32_t>(screen, kFilter) & 0xFFFF; }
 void SetList(void* screen, uint32_t list) { At<uint32_t>(screen, kFilter) = (At<uint32_t>(screen, kFilter) & 0xFFFF0000) | list; }
 
+// The list handles and filter bits both have Stock, Career, My Cars and Bonus in this order.
+bool IsCarInList(uint32_t handle, int list) {
+    if (handle == kInvalidHandle) return false;
+    void* rec = CarRecord(Stable(0), handle);
+    return rec && (At<uint32_t>(rec, kRecFilter) & (1u << list));
+}
+
+// Makes a car the last one of its list.
+void RememberCar(uint32_t handle) {
+    for (int i = 0; i < kGameLists; ++i) {
+        if (!IsCarInList(handle, i)) continue;
+        g_last.cars[i] = handle;
+        return;
+    }
+}
+
+// Gives a new car select screen the last car of each list. Cars that were sold or deleted since are left out.
+void RestoreListCars(void* screen) {
+    for (int i = 0; i < kGameLists; ++i)
+        if (IsCarInList(g_last.cars[i], i)) (&At<uint32_t>(screen, kListHandles))[i] = g_last.cars[i];
+}
+
+void SaveListCars(void* screen) {
+    for (int i = 0; i < kGameLists; ++i) {
+        const uint32_t handle = (&At<uint32_t>(screen, kListHandles))[i];
+        if (handle != kInvalidHandle && !(s.ownRecord && handle == s.handle)) g_last.cars[i] = handle;
+    }
+}
+
 uint32_t& GameMode() { return At<uint32_t>(FEDatabase(), kGameMode); }
 
 // The garage camera of a screen depends on the game mode. Custom Race runs the car select in quick race mode with the
@@ -300,7 +352,7 @@ void UseStockFrontEndKey(void* stable, void* rec) {
     Log("no stock record for vehicle %08X, keeping front end key %08X", vehicle, feKey);
 }
 
-// "Race this event?" was answered with yes. Open the car select instead of starting the race.
+// An event was picked, or "Race this event?" was answered with yes. Open the car select instead of starting the race.
 // Returns false when the game should go on as usual.
 bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t p2) {
     void* race = At<void*>(kChallengeRace);
@@ -353,6 +405,10 @@ bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t 
     s.useOwnCar = false;
     uint32_t* slot = QuickRaceSlot(0);
     s.savedCar = *slot;
+    if (s.savedCar != g_last.customRaceCar) {  // changed since the last visit, so it is the latest choice of its list
+        RememberCar(s.savedCar);
+        g_last.customRaceCar = s.savedCar;
+    }
     *slot = handle;  // the car select starts on the challenge car
     At<uint32_t>(kForceCar) = kInvalidHandle;
     Log("event %08X, car %s (%08X, own record %d), custom race car was %08X", s.eventHash, preset, handle, own, s.savedCar);
@@ -360,8 +416,40 @@ bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t 
     return true;
 }
 
+uint32_t DatumEvent(void* datum) {
+    void* race = datum ? At<void*>(datum, kDatumRace) : nullptr;
+    return race ? EventHash(race) : 0;
+}
+
+// The game always starts on the first event. Go to the one that was selected last.
+void SelectLastEvent(void* screen) {
+    if (!g_last.event) return;
+    void* scroller = static_cast<uint8_t*>(screen) + kScroller;
+    auto* head = &At<uint32_t>(scroller, kScrollerData);
+    int index = 0;
+    for (auto* node = reinterpret_cast<uint32_t*>(*head); node != head; node = reinterpret_cast<uint32_t*>(*node), ++index) {
+        if (DatumEvent(reinterpret_cast<uint8_t*>(node) - kDatumNode) != g_last.event) continue;
+        if (index == 0) return;
+        reinterpret_cast<void(__thiscall*)(void*, int)>(kSetInitialPosition)(scroller, index);
+        auto refresh = At<void(__thiscall**)(void*)>(scroller, 0)[kScrollerRefreshHeader];
+        refresh(scroller);
+        Log("back on event %d (%08X)", index + 1, g_last.event);
+        return;
+    }
+}
+
 void __fastcall ChallengeNotify(void* screen, void* edx, uint32_t msg, void* obj, uint32_t p1, uint32_t p2) {
-    if (g_enabled && msg == kMsgDialogYes && At<void*>(kChallengeRace) && OpenCarSelect(screen, msg, obj, p1, p2)) return;
+    // Every frame sends a message, so this always has the event that is selected when the screen closes.
+    if (uint32_t event = DatumEvent(At<void*>(screen, kScroller + kScrollerCurrent))) g_last.event = event;
+    // The car select is about to open: ignore a second press.
+    if (s.active && (msg == kMsgButtonPressed || msg == kMsgDialogYes || msg == kMsgPadBack)) return;
+    if (msg == kMsgButtonPressed && g_skipConfirm) {
+        // Go on without "Race this event?". The selected event sets theChallengeRace here, or clears it when it is
+        // locked. The game handles that one, and events that keep the game's flow still get the question.
+        reinterpret_cast<void(__thiscall*)(void*, uint32_t, void*, uint32_t, uint32_t)>(kArrayScrollerNotify)(screen, msg, obj, p1, p2);
+        if (At<void*>(kChallengeRace) && OpenCarSelect(screen, kMsgDialogYes, obj, p1, p2)) return;
+    }
+    if (msg == kMsgDialogYes && At<void*>(kChallengeRace) && OpenCarSelect(screen, msg, obj, p1, p2)) return;
     oChallengeNotify(screen, edx, msg, obj, p1, p2);
 }
 
@@ -372,6 +460,7 @@ void __fastcall ChallengeSetup(void* screen, void* edx) {
         LeaveCarSelect();
     }
     oChallengeSetup(screen, edx);
+    SelectLastEvent(screen);
 }
 
 void __fastcall CarSelectSetup(void* screen, void* edx) {
@@ -383,6 +472,8 @@ void __fastcall CarSelectSetup(void* screen, void* edx) {
     if (s.active) SwitchToQuickRaceMode();
     oCarSelectSetup(screen, edx);
     if (!s.active) return;
+    s.screen = screen;
+    RestoreListCars(screen);
     if (*QuickRaceSlot(At<int>(screen, kPlayerNum)) == s.handle) {
         SetList(screen, kListChallenge);
         RefreshCarList(screen);
@@ -436,9 +527,14 @@ void __fastcall CarSelectScrollLists(void* screen, void* edx, int dir) {
     if (dir == 1) i = (i + 1) % n;
     else if (dir == -1) i = (i + n - 1) % n;
     SetList(screen, kListCycle[i]);
-    // Leaving the challenge car: the other lists start on the earlier Custom Race car, if they have it.
+    // A list starts on its last car or on the Custom Race car, whichever comes first in it. Make both the last car. A
+    // list without one starts on the earlier Custom Race car when it has that, and on its first car otherwise.
     uint32_t* slot = QuickRaceSlot(At<int>(screen, kPlayerNum));
-    if (kListCycle[i] != kListChallenge && *slot == s.handle) *slot = s.savedCar;
+    if (i > 0) {  // the cycle has the game's lists in their order, after the Challenge Series list
+        const uint32_t last = (&At<uint32_t>(screen, kListHandles))[i - 1];
+        if (last != kInvalidHandle) *slot = last;
+        else if (*slot == s.handle) *slot = s.savedCar;
+    }
     RefreshCarList(screen);
     RefreshHeader(screen);
 }
@@ -483,11 +579,20 @@ void __fastcall CarSelectCommitStartRace(void* screen, void* edx, int allowError
         }
         Log("start event %08X with %08X (own car %d)", s.eventHash, handle, s.useOwnCar);
         LeaveCarSelect();
+    } else if (At<int>(screen, kPlayerNum) == 0) {
+        // A car picked in Custom Race is also the last one of its list.
+        if (auto* car = At<uint32_t*>(screen, kSelectedCar)) RememberCar(car[kNodeHandle]);
     }
     oCommitStartRace(screen, edx, allowError);
 }
 
 void __fastcall CarSelectDtor(void* screen, void* edx) {
+    if (screen == s.screen) {
+        SaveListCars(screen);
+        s.screen = nullptr;
+        Log("last cars: stock %08X, career %08X, my cars %08X, bonus %08X", g_last.cars[0], g_last.cars[1], g_last.cars[2],
+            g_last.cars[3]);
+    }
     oCarSelectDtor(screen, edx);
     RemoveOwnRecord();  // nothing on the screen uses the record any more
 }
@@ -540,7 +645,7 @@ template <class T> bool Hook(uintptr_t at, void* detour, T* original, const char
 
 void Install() {
     LoadSettings();
-    Log("NFSMW Challenge Car Select, enabled %d", g_enabled);
+    Log("NFSMW Challenge Car Select, enabled %d, skip confirm %d", g_enabled, g_skipConfirm);
     if (!g_enabled) return;
     if (!IsSupportedExe()) {
         Log("not speed.exe 1.3, doing nothing");

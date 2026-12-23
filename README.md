@@ -5,7 +5,7 @@
 In the Challenge Series of NFS Most Wanted every event comes with its own car, and you can't change it. This mod lets you drive the
 events with any car you can use in Custom Race.
 
-When you confirm an event, the game no longer starts the race right away. It opens the same car select as Custom Race. The event's
+When you pick an event, the game no longer starts the race right away. It opens the same car select as Custom Race. The event's
 own car is in an extra list called "Challenge Series", and it is selected when the screen opens. After that, you can select your
 preferred vehicle—just as you would for a custom race—and proceed directly to enter the challenge.
 
