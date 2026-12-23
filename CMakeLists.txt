@@ -21,3 +21,10 @@ target_compile_definitions(NFSMWChallengeCarSelect PRIVATE WIN32_LEAN_AND_MEAN N
 if(MSVC)
   target_compile_options(NFSMWChallengeCarSelect PRIVATE /W4 /utf-8)
 endif()
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(challenge_selection_memory_tests tests/challenge_selection_memory_tests.cpp)
+  target_include_directories(challenge_selection_memory_tests PRIVATE src)
+  add_test(NAME challenge_selection_memory COMMAND challenge_selection_memory_tests)
+endif()

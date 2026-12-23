@@ -9,11 +9,13 @@
 // against the disassembly.
 
 #include <windows.h>
+#include <intrin.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdarg>
 #include <string>
 #include "MinHook.h"
+#include "ChallengeSelectionMemory.h"
 
 namespace {
 
@@ -36,6 +38,9 @@ constexpr uintptr_t kRefreshCarList = 0x7BF7B0;       // UIQRCarSelect::RefreshC
 constexpr uintptr_t kScrollLists = 0x7BF970;          // UIQRCarSelect::ScrollLists(dir)
 constexpr uintptr_t kRefreshHeader = 0x7ADA50;        // UIQRCarSelect::RefreshHeader
 constexpr uintptr_t kSetupForPlayer = 0x7B4E20;       // UIQRCarSelect::SetupForPlayer(player)
+constexpr uintptr_t kArrayInitial = 0x593560;        // ArrayScroller::SetInitialPosition(index)
+constexpr uintptr_t kArrayCount = 0x5106B0;          // ArrayScroller::GetNumDatum()
+constexpr uintptr_t kArrayAt = 0x588250;             // ArrayScroller::GetDatumAt(index)
 constexpr uintptr_t kCommitStartRace = 0x7A3AF0;      // UIQRCarSelect::CommitChangeStartRace(allowError)
 constexpr uintptr_t kCarSelectDtor = 0x7BAA30;        // UIQRCarSelect::~UIQRCarSelect
 constexpr uintptr_t kGetPlayerCarType = 0x5FC5C0;     // GRaceParameters::GetPlayerCarType
@@ -76,12 +81,16 @@ constexpr size_t kNodeSize = 0x10;
 
 // FEDatabase members
 constexpr uintptr_t kGameMode = 0x12C;     // eFE_GAME_MODE bits
+// PC 1.3 UserProfile and the ChallengeSeries ArrayScroller subobject.
+constexpr uintptr_t kProfileP1 = 0x10, kProfileNamed = 0x20, kProfileStable = 0x414;
+constexpr uintptr_t kChallengeScroller = 0x2C, kChallengeDatumLocked = 0x16, kChallengeDatumRace = 0x18;
 constexpr uint32_t kModeChallenge = 2, kModeQuickRace = 4, kModeSelect = 0x400;
 
 // FEPlayerCarDB: starts with its car records
 constexpr int kCarRecords = 200;
 constexpr size_t kCarRecordSize = 0x14;
 constexpr uintptr_t kRecHandle = 0x0, kRecFEKey = 0x4, kRecVehicle = 0x8, kRecFilter = 0xC;
+constexpr uintptr_t kRecCustomization = 0x10, kRecCareer = 0x11;
 
 // car lists (the filter bits of a car record)
 constexpr uint32_t kListStock = 0x01, kListCareer = 0x02, kListMyCars = 0x04, kListBonus = 0x08, kListPreset = 0x10;
@@ -167,6 +176,66 @@ void LoadSettings() {
     g_log = ReadInt(ini, L"Log", 0) != 0;
 }
 
+// ---- selection memory (not a save-file field or a temporary car record) ----
+
+namespace Memory = ChallengeSelectionMemory;
+Memory::Memory g_selectionMemory;
+bool g_selectionMemoryReady = false;
+thread_local void* g_challengeScroller = nullptr;
+thread_local void* g_nativeMyCarsSetup = nullptr;
+
+struct ScopedScreen {
+    void*& binding;
+    void* previous;
+    ScopedScreen(void*& bound, void* screen) : binding(bound), previous(bound) { binding = screen; }
+    ~ScopedScreen() { binding = previous; }
+};
+
+Memory::Profile ActiveProfile() {
+    Memory::Profile stamp{};
+    auto* database = FEDatabase();
+    if (!database) return stamp;
+    auto* user = At<const char*>(database, kProfileP1);
+    if (!user || !At<bool>(const_cast<char*>(user), kProfileNamed)) return stamp;
+    auto* stable = Stable(0);
+    if (!stable || reinterpret_cast<uintptr_t>(stable) != reinterpret_cast<uintptr_t>(user) + kProfileStable)
+        return stamp;
+    const size_t size = strnlen_s(user, stamp.name.size());
+    if (size == 0 || size >= stamp.name.size()) return {};
+    stamp.database = reinterpret_cast<uintptr_t>(database);
+    stamp.user = reinterpret_cast<uintptr_t>(user);
+    stamp.stable = reinterpret_cast<uintptr_t>(stable);
+    for (size_t i = 0; i < size; ++i) stamp.name[i] = user[i];
+    return stamp;
+}
+
+std::optional<Memory::MyCar> OwnedMyCar(const Memory::Profile& profile, uint32_t handle, uint32_t challengeAlias) {
+    if (!profile.Valid() || handle == kInvalidHandle || handle == challengeAlias)
+        return std::nullopt;
+    auto* rec = CarRecord(reinterpret_cast<void*>(profile.stable), handle);
+    if (!rec || At<uint32_t>(rec, kRecHandle) != handle || !(At<uint32_t>(rec, kRecFilter) & kListMyCars))
+        return std::nullopt;
+    return Memory::MyCar{handle, At<uint32_t>(rec, kRecFEKey), At<uint32_t>(rec, kRecVehicle),
+                         At<uint8_t>(rec, kRecCustomization), At<uint8_t>(rec, kRecCareer)};
+}
+
+bool IsSingleUnlockedListCar(void* screen, uint32_t handle) {
+    const auto* head = reinterpret_cast<const uint32_t*>(reinterpret_cast<uintptr_t>(screen) + kCarList);
+    auto* previous = head;
+    bool found = false;
+    for (auto* node = reinterpret_cast<const uint32_t*>(head[kNodeNext]); node != head;
+         node = reinterpret_cast<const uint32_t*>(node[kNodeNext])) {
+        // Native RefreshCarList has already constructed this list for SetupForPlayer.
+        if (!node || reinterpret_cast<const uint32_t*>(node[kNodePrev]) != previous) return false;
+        if (node[kNodeHandle] == handle) {
+            if (found || *reinterpret_cast<const uint8_t*>(&node[kNodeLocked]) != 0) return false;
+            found = true;
+        }
+        previous = node;
+    }
+    return found && reinterpret_cast<const uint32_t*>(head[kNodePrev]) == previous;
+}
+
 // ---- state ----
 
 struct {
@@ -180,6 +249,7 @@ struct {
     uint32_t overrideEvent = 0;   // the event that useOwnCar is for
     bool modeSwitched = false;    // the front end is in Custom Race mode while the car select is open
     uint32_t savedMode = 0;       // the game mode from before the switch
+    Memory::MyCarsVisit myCarsVisit;
 } s;
 
 // Removes the challenge car record this mod made, once nothing uses it any more.
@@ -215,6 +285,7 @@ void LeaveCarSelect() {
     RestoreMode();
     s.active = false;
     s.removePending = s.ownRecord;
+    s.myCarsVisit.Close();
 }
 
 // ---- hooks ----
@@ -226,7 +297,7 @@ using CarTypeFn = const char*(__fastcall*)(void*, void*);
 
 NotifyFn oChallengeNotify, oCarSelectNotify;
 ThisFn oChallengeSetup, oCarSelectSetup, oRefreshCarList, oRefreshHeader, oCarSelectDtor;
-IntFn oScrollLists, oCommitStartRace;
+IntFn oScrollLists, oCommitStartRace, oSetupForPlayer, oArrayInitial;
 CarTypeFn oGetPlayerCarType;
 
 // All Challenge Series presets share a placeholder front end key, so their record would show "temp" as its name and
@@ -286,12 +357,17 @@ bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t 
     reinterpret_cast<void(__thiscall*)(void*, void*)>(kFreeCustomRace)(RaceDatabase(), custom);
 
     s.active = true;
+    s.myCarsVisit.Open();
     s.handle = handle;
     s.ownRecord = own;
     s.eventHash = EventHash(race);
     s.useOwnCar = false;
     uint32_t* slot = QuickRaceSlot(0);
     s.savedCar = *slot;
+    if (g_selectionMemoryReady) {
+        const auto profile = ActiveProfile();
+        g_selectionMemory.RememberCar(profile, OwnedMyCar(profile, s.savedCar, handle), true);
+    }
     *slot = handle;  // the car select starts on the challenge car
     At<uint32_t>(kForceCar) = kInvalidHandle;
     Log("event %08X, car %s (%08X, own record %d), custom race car was %08X", s.eventHash, preset, handle, own, s.savedCar);
@@ -300,7 +376,12 @@ bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t 
 }
 
 void __fastcall ChallengeNotify(void* screen, void* edx, uint32_t msg, void* obj, uint32_t p1, uint32_t p2) {
-    if (g_enabled && msg == kMsgDialogYes && At<void*>(kChallengeRace) && OpenCarSelect(screen, msg, obj, p1, p2)) return;
+    if (g_enabled && msg == kMsgDialogYes) {
+        if (auto* race = At<void*>(kChallengeRace)) {
+            if (g_selectionMemoryReady) g_selectionMemory.RememberEvent(ActiveProfile(), EventHash(race));
+            if (OpenCarSelect(screen, msg, obj, p1, p2)) return;
+        }
+    }
     oChallengeNotify(screen, edx, msg, obj, p1, p2);
 }
 
@@ -310,7 +391,56 @@ void __fastcall ChallengeSetup(void* screen, void* edx) {
         *QuickRaceSlot(0) = s.savedCar;
         LeaveCarSelect();
     }
+    // The original Setup populates and filters the list before asking its
+    // ArrayScroller to initialize once. Replace that request, not its result.
+    void* scroller = g_selectionMemoryReady
+        ? reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(screen) + kChallengeScroller) : nullptr;
+    ScopedScreen scope(g_challengeScroller, scroller);
     oChallengeSetup(screen, edx);
+}
+
+void __fastcall ArrayInitialPosition(void* scroller, void* edx, int requested) {
+    // Only the verified Challenge Setup call, not unrelated re-entrant UI work.
+    if (scroller && scroller == g_challengeScroller && requested == 0 &&
+        reinterpret_cast<uintptr_t>(_ReturnAddress()) == 0x7AEA7C) {
+        const uint32_t wanted = g_selectionMemory.Event(ActiveProfile());
+        if (wanted != 0) {
+            const int count = reinterpret_cast<int(__thiscall*)(void*)>(kArrayCount)(scroller);
+            requested = Memory::EventPosition(wanted, requested, count, [scroller](int i) -> Memory::EventEntry {
+                auto* item = reinterpret_cast<void*(__thiscall*)(void*, int)>(kArrayAt)(scroller, i);
+                if (!item) return {};
+                auto* race = At<void*>(item, kChallengeDatumRace);
+                if (!race) return {};
+                return {EventHash(race), At<bool>(item, kChallengeDatumLocked)};
+            });
+        }
+    }
+    oArrayInitial(scroller, edx, requested);
+}
+
+void __fastcall CarSelectSetupForPlayer(void* screen, void* edx, int player) {
+    uint32_t forced = kInvalidHandle;
+    const auto screenId = reinterpret_cast<uintptr_t>(screen);
+    const bool isMyCars = List(screen) == kListMyCars;
+    // Normal Quick Race reaches SetupForPlayer through the same native list
+    // construction. A regular revisit must not prefer a stale general
+    // Quick Race selection over the last actual My Cars choice either.
+    if (g_selectionMemoryReady && !s.active && isMyCars && player == 0 && screen == g_nativeMyCarsSetup)
+        s.myCarsVisit.Enter(screenId, true);
+    if (g_selectionMemoryReady && s.myCarsVisit.Take(screenId, isMyCars, player == 0)) {
+        const auto profile = ActiveProfile();
+        const auto remembered = g_selectionMemory.Car(profile);
+        const uint32_t existing = At<uint32_t>(kForceCar);
+        if (remembered && existing == kInvalidHandle) {
+            forced = Memory::PreferredCar(remembered, OwnedMyCar(profile, remembered->handle, s.active ? s.handle : kInvalidHandle),
+                                          existing, IsSingleUnlockedListCar(screen, remembered->handle));
+            if (forced != kInvalidHandle) At<uint32_t>(kForceCar) = forced;
+        }
+    }
+    // One native selection/load, including the usual selected-car validation.
+    oSetupForPlayer(screen, edx, player);
+    if (forced != kInvalidHandle && At<uint32_t>(kForceCar) == forced)
+        At<uint32_t>(kForceCar) = kInvalidHandle;
 }
 
 void __fastcall CarSelectSetup(void* screen, void* edx) {
@@ -319,8 +449,16 @@ void __fastcall CarSelectSetup(void* screen, void* edx) {
         *QuickRaceSlot(0) = s.savedCar;
         LeaveCarSelect();
     }
-    if (s.active) SwitchToQuickRaceMode();
-    oCarSelectSetup(screen, edx);
+    if (s.active) {
+        s.myCarsVisit.Bind(reinterpret_cast<uintptr_t>(screen));
+        SwitchToQuickRaceMode();
+    }
+    const bool normalQuickRace = g_selectionMemoryReady && !s.active && FEDatabase() && (GameMode() & kModeQuickRace);
+    if (normalQuickRace) s.myCarsVisit.Bind(reinterpret_cast<uintptr_t>(screen));
+    {
+        ScopedScreen scope(g_nativeMyCarsSetup, normalQuickRace ? screen : nullptr);
+        oCarSelectSetup(screen, edx);
+    }
     if (!s.active) return;
     if (*QuickRaceSlot(At<int>(screen, kPlayerNum)) == s.handle) {
         SetList(screen, kListChallenge);
@@ -365,6 +503,10 @@ void __fastcall CarSelectRefreshCarList(void* screen, void* edx) {
 // Up and down go through the lists, with the Challenge Series list first.
 void __fastcall CarSelectScrollLists(void* screen, void* edx, int dir) {
     if (!s.active) {
+        const bool nativeEntry = g_selectionMemoryReady && FEDatabase() && (GameMode() & kModeQuickRace) &&
+            List(screen) != kListMyCars;
+        if (nativeEntry) s.myCarsVisit.Bind(reinterpret_cast<uintptr_t>(screen));
+        ScopedScreen scope(g_nativeMyCarsSetup, nativeEntry ? screen : nullptr);
         oScrollLists(screen, edx, dir);
         return;
     }
@@ -374,7 +516,10 @@ void __fastcall CarSelectScrollLists(void* screen, void* edx, int dir) {
         if (kListCycle[k] == List(screen)) i = k;
     if (dir == 1) i = (i + 1) % n;
     else if (dir == -1) i = (i + n - 1) % n;
+    const bool changedToMyCars = List(screen) != kListMyCars && kListCycle[i] == kListMyCars;
     SetList(screen, kListCycle[i]);
+    if (g_selectionMemoryReady)
+        s.myCarsVisit.Enter(reinterpret_cast<uintptr_t>(screen), changedToMyCars);
     // Leaving the challenge car: the other lists start on the earlier Custom Race car, if they have it.
     uint32_t* slot = QuickRaceSlot(At<int>(screen, kPlayerNum));
     if (kListCycle[i] != kListChallenge && *slot == s.handle) *slot = s.savedCar;
@@ -407,6 +552,14 @@ void __fastcall CarSelectNotify(void* screen, void* edx, uint32_t msg, void* obj
 }
 
 void __fastcall CarSelectCommitStartRace(void* screen, void* edx, int allowError) {
+    if (g_selectionMemoryReady && List(screen) == kListMyCars && At<int>(screen, kPlayerNum) == 0 &&
+        (GameMode() & kModeQuickRace)) {
+        const auto* car = At<const uint32_t*>(screen, kSelectedCar);
+        if (car && *reinterpret_cast<const uint8_t*>(&car[kNodeLocked]) == 0) {
+            const auto profile = ActiveProfile();
+            g_selectionMemory.RememberCar(profile, OwnedMyCar(profile, car[kNodeHandle], s.active ? s.handle : kInvalidHandle));
+        }
+    }
     if (s.active) {
         auto* car = At<uint32_t*>(screen, kSelectedCar);
         uint32_t handle = car ? car[kNodeHandle] : kInvalidHandle;
@@ -427,6 +580,7 @@ void __fastcall CarSelectCommitStartRace(void* screen, void* edx, int allowError
 }
 
 void __fastcall CarSelectDtor(void* screen, void* edx) {
+    s.myCarsVisit.Close(reinterpret_cast<uintptr_t>(screen));
     oCarSelectDtor(screen, edx);
     RemoveOwnRecord();  // nothing on the screen uses the record any more
 }
@@ -477,6 +631,28 @@ template <class T> bool Hook(uintptr_t at, void* detour, T* original, const char
     return true;
 }
 
+// Only the optional bookmark hooks require these exact additional PC ABI
+// witnesses. Do not force an already replaced routine or remove baseline
+// Challenge Car Select when a different mod owns one of these entry points.
+bool SelectionMemoryAbi() {
+    constexpr Prologue sites[] = {
+        {kSetupForPlayer, "\x51\x53\x8B\x1D\x90"},
+        {kArrayInitial, "\x53\x55\x8B\xE9\x56"},
+        {kArrayCount, "\x6A\x00\x83\xC1\x10"},
+        {kArrayAt, "\x56\x8D\x71\x10\x6A"},
+        {0x7AEA77, "\xE8\xE4\x4A\xDE\xFF"}, // Challenge Setup's native initial-position call
+        {0x7A40EB, "\x41\x16\x84\xC0\x75"}, // ChallengeDatum locked field witness
+        {0x7A40F1, "\x8B\x41\x18\xA3\x7C"}, // ChallengeDatum race field witness
+        {0x4061BF, "\x81\x10\x05\x14\x04"}, // PC profile/stable offsets
+        {0x56DB10, "\x8A\x41\x20\xC3\xCC"}, // UserProfile::IsNamed
+        {0x7AE958, "\x8D\x6F\x2C\x8B\xCD"}, // ArrayScroller offset in the challenge screen
+    };
+    for (auto& site : sites)
+        for (int i = 0; i < 5; ++i)
+            if (At<uint8_t>(site.at + i) != static_cast<uint8_t>(site.bytes[i])) return false;
+    return true;
+}
+
 void Install() {
     LoadSettings();
     Log("NFSMW Challenge Car Select, enabled %d", g_enabled);
@@ -496,7 +672,17 @@ void Install() {
               Hook(kCommitStartRace, &CarSelectCommitStartRace, &oCommitStartRace, "UIQRCarSelect::CommitChangeStartRace") &&
               Hook(kCarSelectDtor, &CarSelectDtor, &oCarSelectDtor, "UIQRCarSelect::~UIQRCarSelect") &&
               Hook(kGetPlayerCarType, &GetPlayerCarType, &oGetPlayerCarType, "GRaceParameters::GetPlayerCarType");
+    if (ok && SelectionMemoryAbi()) {
+        if (Hook(kSetupForPlayer, &CarSelectSetupForPlayer, &oSetupForPlayer, "UIQRCarSelect::SetupForPlayer")) {
+            if (Hook(kArrayInitial, &ArrayInitialPosition, &oArrayInitial, "ArrayScroller::SetInitialPosition"))
+                g_selectionMemoryReady = true;
+            else if (MH_RemoveHook(reinterpret_cast<void*>(kSetupForPlayer)) != MH_OK)
+                ok = false;  // Do not enable an incomplete optional group.
+        }
+    }
+    Log(g_selectionMemoryReady ? "selection memory ready" : "selection memory unavailable; baseline flow retained");
     if (!ok || MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
+        g_selectionMemoryReady = false;
         MH_Uninitialize();
         Log("not installed");
         return;
