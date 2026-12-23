@@ -9,7 +9,9 @@ When you pick an event, the game no longer starts the race right away. It opens 
 own car is in an extra list called "Challenge Series", and it is selected when the screen opens. After that, you can select your
 preferred vehicle—just as you would for a custom race—and proceed directly to enter the challenge.
 
-It works on speed.exe 1.3 only (the 32-bit PC executable) and it does not change any game file or your save.
+It works on speed.exe 1.3 only (the 32-bit PC executable) and does not edit the game executable or save files directly.
+
+See the [selection rules and acceptance checks](documents/Selection.md) for the event, garage and Back behavior.
 
 ## Requirement
 
