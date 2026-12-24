@@ -5,16 +5,22 @@ It adds a choice to each supported event. It does not replace the car in the eve
 
 ## What the player sees
 
-1. Choose an available Challenge Series event. The game's confirmation dialog still appears.
-   Declining it does not open the car select.
-2. Confirm the event. The game opens the Custom Race car select (`Car_Select.fng`), with
-   the Custom Race camera. The initial list is **Challenge Series**. Its only entry is
+1. Choose an available Challenge Series event. By default the game's confirmation dialog is
+   skipped. With `SkipConfirm=0` it appears, and declining it does not open the car select.
+   A locked event does nothing, as in the game.
+2. The game opens the Custom Race car select (`Car_Select.fng`), with the Custom Race camera. The initial list is **Challenge Series**. Its only entry is
    the car configured for this event, including the event's preset.
 3. Use the normal list controls to cycle in either direction through
    **Challenge Series -> Stock -> Career -> My Cars -> Bonus -> Challenge Series**.
    Other lists use the game's cars and lock rules. The extra list is only for this screen.
 4. Accept to continue through the game's normal race-start controls, or go back to
    the Challenge Series. Returning from Showcase is not the same as cancelling the event.
+
+The Challenge Series comes back on the event that was selected last. Each of the game's lists
+starts on the car that was selected last in it, also when you only browsed and went back. A car
+picked in Custom Race counts too. If the Custom Race car changed since the last visit, that car
+is the last one of its list. Cars that are no longer in the garage are left out. This is kept
+until the game is closed and is not saved. The event's own car is still the first selection.
 
 The selected event, its objectives and how the game records the result stay the same.
 Choosing a faster car can change the difficulty.
@@ -38,8 +44,9 @@ example, can affect whether the game asks about transmission.
 - **Entry.** On a confirmed event with a player preset, prepare the selected race
   through the game's race database and remember the player's current Custom Race car.
   Resolve the preset in the front-end garage. Reuse an existing record if present.
-  If the event has no player car, the preset cannot be found or a needed record
-  cannot be created, keep the original game flow.
+  If the garage is full, lend the place of one hidden record that no car list shows,
+  and put its bytes back on exit. If the event has no player car, the preset cannot be
+  found or a needed record cannot be created, keep the original game flow, with its dialog.
 - **Display.** Use the Quick Race and mode-select flags while the car select is
   open so the game chooses the `quickrace_car_select` camera and layout. Preserve
   the other mode flags. Use the main menu's Challenge Series label and icon. The
@@ -64,6 +71,7 @@ event data needs to be edited on disk.
 
 The ASI creates `NFSMWChallengeCarSelect.ini` beside itself when missing. Under
 `[Main]`, `Enabled=1` enables selection and `Enabled=0` leaves the normal game flow.
+`SkipConfirm=1` skips the confirmation dialog and `SkipConfirm=0` keeps it.
 `Log=0` is the default. With `Log=1`, the adjacent log records installation,
 event entry, race commit, Back and temporary-record cleanup when they occur.
 
@@ -75,14 +83,17 @@ before starting. An `installed` log entry confirms initialization only. A
 
 | Check | Expected result |
 | --- | --- |
-| Open an event, then decline | Remain in Challenge Series without a temporary car |
-| Confirm an event | Challenge Series shows 1/1, with the original car and the Custom Race camera |
+| With `SkipConfirm=0`, open an event, then decline | Remain in Challenge Series without a temporary car |
+| Pick an event | The car select opens without a dialog. Challenge Series shows 1/1, with the original car and the Custom Race camera |
 | Accept the default | The original preset is on the starting line; the previous Custom Race choice survives |
 | Cycle both ways and select an alternative | The chosen car starts the same event and becomes the Custom Race choice for that race type |
 | Browse another list, then Back | Return to Challenge Series, not Track Options; the previous Custom Race car is restored |
 | Enter and leave Showcase, then accept or cancel | Return to the picker; both exit paths still work |
 | Revisit the same event and a different one | Each opens on its own preset, with no prior alternative forced |
+| Leave the car select with Back, or finish a race | The Challenge Series is on the same event |
+| Pick a My Cars vehicle, reopen the car select and go to My Cars through other lists | My Cars starts on that vehicle |
 | Load a profile after the game saves | No temporary car remains; any pre-existing preset is still present |
 | Open Custom Race independently | No Challenge Series list or forced car |
-| Test a missing preset or a full garage requiring a new record | Use the original event flow without replacing any existing car |
+| Test a missing preset | Use the original event flow without replacing any existing car |
+| Test a full garage | The car select opens, and the hidden record is back afterwards |
 | Restart with `Enabled=0` | The native Challenge Series flow runs without the added car select |
