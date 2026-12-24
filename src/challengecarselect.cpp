@@ -3,7 +3,8 @@
 //
 // Lets you pick your own car for a Challenge Series event. After you confirm an event, the game opens the Custom Race
 // car select (Car_Select.fng) instead of starting the race. The event's own car is in an extra list, "Challenge Series",
-// and is selected by default. The other lists (Stock, Career, My Cars, Bonus) work as in Custom Race.
+// and is selected by default. The other lists (Stock, Career, My Cars, Bonus) work as in Custom Race. The game's hidden
+// Debug list, which holds the Challenge Series vehicles (police cars, taxi, garbage truck...), comes last.
 //
 // speed.exe 1.3 only. The addresses come from the NFSMW decompilation project (PC 1.3 symbols) and were checked
 // against the disassembly.
@@ -52,6 +53,8 @@ constexpr uintptr_t kMapJoyParam = 0x572FF0;          // FEngMapJoyParamToJoypor
 constexpr uintptr_t kGetCarRecord = 0x56ECC0;         // FEPlayerCarDB::GetCarRecordByHandle(handle)
 constexpr uintptr_t kCreatePresetCar = 0x590A20;      // FEPlayerCarDB::CreateNewPresetCar(name)
 constexpr uintptr_t kDeleteCar = 0x581370;            // FEPlayerCarDB::DeleteCar(handle, filter, wasSold)
+constexpr uintptr_t kGetNumCars = 0x5812C0;           // FEPlayerCarDB::GetNumCars(filter)
+constexpr uintptr_t kSaveProfile = 0x590150;          // cFrontendDatabase::SaveUserProfileToBuffer(buffer, size)
 constexpr uintptr_t kFindPresetCar = 0x748130;        // FindFEPresetCar(hash)
 constexpr uintptr_t kFEHashUpper = 0x5AF1C0;          // FEHashUpper(string)
 constexpr uintptr_t kUpgradesFlush = 0x66B910;        // Physics::Upgrades::Flush
@@ -76,7 +79,7 @@ constexpr uintptr_t kDatumRace = 0x18;     // GRaceParameters*
 constexpr uintptr_t kPackageName = 0x10;   // const char* (MenuScreen)
 constexpr uintptr_t kCarList = 0x2C;       // bTList<SelectableCar>: head, tail
 constexpr uintptr_t kSelectedCar = 0x34;   // SelectableCar*
-constexpr uintptr_t kListHandles = 0x50;   // uint32[6], the last car of each list, [0] = Stock
+constexpr uintptr_t kListHandles = 0x50;   // uint32[6], the last car of each list, see kLists
 constexpr uintptr_t kShowcase = 0x1A5;     // bool
 constexpr uintptr_t kPlayerNum = 0x1A8;    // int
 constexpr uintptr_t kFilter = 0x1AC;       // uint32: region bits << 16 | list bit
@@ -96,13 +99,24 @@ constexpr size_t kCarRecordSize = 0x14;
 constexpr uintptr_t kRecHandle = 0x0, kRecFEKey = 0x4, kRecVehicle = 0x8, kRecFilter = 0xC;
 
 // car lists (the filter bits of a car record)
-constexpr uint32_t kListStock = 0x01, kListCareer = 0x02, kListMyCars = 0x04, kListBonus = 0x08, kListPreset = 0x10;
+constexpr uint32_t kListStock = 0x01, kListCareer = 0x02, kListMyCars = 0x04, kListBonus = 0x08, kListPreset = 0x10,
+                   kListDebug = 0x20;
 constexpr uint32_t kListChallenge = 0x80;  // not used by the game
-constexpr uint32_t kListsShown = kListStock | kListCareer | kListMyCars | kListBonus | kListPreset;
+constexpr uint32_t kListsNormal = kListStock | kListCareer | kListMyCars | kListBonus | kListPreset;
+constexpr uint32_t kAllRegions = 0xF0000;
 constexpr uint32_t kCareerStartHandle = 0x12345678;  // the career start car (FEPlayerCarDB::Default)
 constexpr uintptr_t kRecCustomization = 0x10, kRecCareer = 0x11;
-constexpr int kGameLists = 4;              // Stock, Career, My Cars, Bonus: list i has the filter bit 1 << i
-constexpr uint32_t kListCycle[] = {kListChallenge, kListStock, kListCareer, kListMyCars, kListBonus};
+// and its customization records: the parts of the My Cars, Career, Bonus and preset cars, by index in kRecCustomization
+constexpr uintptr_t kCustomizations = 0xFA0;
+constexpr int kCustomizationRecords = 75;
+constexpr size_t kCustomizationSize = 0x198;
+constexpr uintptr_t kCustomizationHandle = 0x194;  // uint8, 0xFF = free
+
+// The game's lists in the order up and down go through them, after the Challenge Series list. handle is the place of the
+// list in the screen's kListHandles.
+struct GameList { uint32_t filter; int handle; };
+constexpr GameList kLists[] = {{kListStock, 0}, {kListCareer, 1}, {kListMyCars, 2}, {kListBonus, 3}, {kListDebug, 5}};
+constexpr int kGameLists = sizeof kLists / sizeof kLists[0];
 
 constexpr uint32_t kInvalidHandle = 0xFFFFFFFF;
 
@@ -143,6 +157,7 @@ void RefreshHeader(void* screen) { reinterpret_cast<void(__thiscall*)(void*)>(kR
 std::wstring g_dir;  // the folder of the ASI, with a trailing slash
 bool g_enabled = true;
 bool g_skipConfirm = true;
+bool g_debugCars = true;
 bool g_log = false;
 
 // NFSMWChallengeCarSelect.ini of the source tree, written when the INI is missing
@@ -183,6 +198,7 @@ void LoadSettings() {
     }
     g_enabled = ReadInt(ini, L"Enabled", 1) != 0;
     g_skipConfirm = ReadInt(ini, L"SkipConfirm", 1) != 0;
+    g_debugCars = ReadInt(ini, L"ShowDebugCars", 1) != 0;
     g_log = ReadInt(ini, L"Log", 0) != 0;
 }
 
@@ -191,7 +207,8 @@ void LoadSettings() {
 struct {
     bool active = false;          // the car select was opened for a challenge and is still open
     uint32_t handle = 0;          // car record handle of the challenge car (the hash of its preset name)
-    bool ownRecord = false;       // this mod made the record, so it has to remove it again
+    char preset[64] = {};         // its preset name
+    bool ownRecord = false;       // the car stable has a record this mod made, so it has to remove it again
     uint32_t savedCar = 0;        // the Custom Race car from before the car select
     uint32_t eventHash = 0;       // the challenge event
     bool removePending = false;   // remove the record once the car select screen is gone
@@ -205,28 +222,67 @@ struct {
 // The last selections. The game forgets them with the screen, so they are kept here until the game is closed.
 struct {
     uint32_t event = 0;           // the last selected event of the Challenge Series
-    uint32_t cars[kGameLists] = {kInvalidHandle, kInvalidHandle, kInvalidHandle, kInvalidHandle};  // by list
+    uint32_t cars[kGameLists] = {kInvalidHandle, kInvalidHandle, kInvalidHandle, kInvalidHandle, kInvalidHandle};  // see kLists
     uint32_t customRaceCar = kInvalidHandle;  // the Custom Race car when the car select was last opened
 } g_last;
 
-// A full car stable (200 records) has no room for the challenge car. Then one record that no car list shows is lent
-// for it: the stable holds such records for the Challenge Series vehicles (police cars, taxi, garbage truck...) in a
-// debug list. Its bytes are kept here and put back in the same place when the challenge car record goes.
+bool IsCarInList(uint32_t handle, uint32_t list) {
+    if (handle == kInvalidHandle) return false;
+    void* rec = CarRecord(Stable(0), handle);
+    return rec && (At<uint32_t>(rec, kRecFilter) & list);
+}
+
+// A Debug car that races a challenge. The race and the pause menu read it from the Custom Race car, but it must not stay
+// there: the game saves that car, and from the Debug list its own Custom Race car select runs into lists that don't exist.
+struct {
+    uint32_t* slot = nullptr;     // the Custom Race car of the race type, null when no Debug car is in it
+    uint32_t car = 0;
+    uint32_t before = 0;          // the car to put back
+} g_debugRace;
+
+// Whether the car is still there. Another profile may have been loaded since, with other cars under the same handles.
+bool IsDebugRaceCar() {
+    return g_debugRace.slot && *g_debugRace.slot == g_debugRace.car && IsCarInList(g_debugRace.car, kListDebug) &&
+           CarRecord(Stable(0), g_debugRace.before);
+}
+
+void EndDebugRace() {
+    if (!g_debugRace.slot) return;
+    if (IsDebugRaceCar()) {
+        *g_debugRace.slot = g_debugRace.before;
+        Log("custom race car restored to %08X after the race with debug car %08X", g_debugRace.before, g_debugRace.car);
+    }
+    g_debugRace.slot = nullptr;
+}
+
+// The challenge car needs a car record and a customization record. A stable with 200 cars or 75 customizations has no
+// room for them. Then a record that only the Debug list shows, and the parts of a car that no list shows at that moment,
+// are lent for it. The challenge car has its records only while the Challenge Series list is on the screen, so every
+// other list is complete when it is shown. The lent bytes are kept here and go back to the same place.
 struct {
     bool lent = false;
     int index = -1;
     uint8_t bytes[kCarRecordSize] = {};
 } g_lent;
 
+struct {
+    bool lent = false;
+    int index = -1;
+    uint8_t bytes[kCustomizationSize] = {};
+} g_lentParts;
+
 uint8_t* RecordAt(void* stable, int i) { return static_cast<uint8_t*>(stable) + i * kCarRecordSize; }
 
+uint8_t* PartsAt(void* stable, int i) { return static_cast<uint8_t*>(stable) + kCustomizations + i * kCustomizationSize; }
+
 bool LendHiddenRecord(void* stable) {
-    const uint32_t current = *QuickRaceSlot(0);
+    for (int i = 0; i < kCarRecords; ++i)
+        if (At<uint32_t>(RecordAt(stable, i), kRecHandle) == kInvalidHandle) return false;  // not needed
     for (int i = kCarRecords - 1; i >= 0; --i) {
         uint8_t* rec = RecordAt(stable, i);
         const uint32_t handle = At<uint32_t>(rec, kRecHandle);
-        if (handle == kInvalidHandle || handle == kCareerStartHandle || handle == current) continue;
-        if (At<uint32_t>(rec, kRecFilter) & 0xFFFF & kListsShown) continue;
+        if (handle == kInvalidHandle || handle == kCareerStartHandle || handle == s.savedCar) continue;
+        if (At<uint32_t>(rec, kRecFilter) & kListsNormal) continue;
         if (rec[kRecCustomization] != 0xFF || rec[kRecCareer] != 0xFF) continue;
         std::memcpy(g_lent.bytes, rec, kCarRecordSize);
         g_lent.index = i;
@@ -257,29 +313,113 @@ void ReturnHiddenRecord() {
     Log("put back hidden record %08X", *reinterpret_cast<uint32_t*>(g_lent.bytes));
 }
 
-// Removes the challenge car record this mod made, once nothing uses it any more.
-void RemoveOwnRecord() {
-    if (!s.removePending) return;
-    s.removePending = false;
+bool LendParts(void* stable) {
+    enum : uint8_t { kUnused, kBonus, kKeep } use[kCustomizationRecords] = {};
+    for (int i = 0; i < kCustomizationRecords; ++i)
+        if (PartsAt(stable, i)[kCustomizationHandle] == 0xFF) return false;  // not needed
+    for (int i = 0; i < kCarRecords; ++i) {
+        uint8_t* rec = RecordAt(stable, i);
+        const uint32_t handle = At<uint32_t>(rec, kRecHandle);
+        if (handle == kInvalidHandle || rec[kRecCustomization] >= kCustomizationRecords) continue;
+        const bool bonus = (At<uint32_t>(rec, kRecFilter) & 0xFFFF) == kListBonus && handle != s.savedCar;
+        use[rec[kRecCustomization]] = bonus ? kBonus : kKeep;
+    }
+    for (uint8_t wanted : {kUnused, kBonus}) {
+        for (int i = kCustomizationRecords - 1; i >= 0; --i) {
+            if (use[i] != wanted) continue;
+            std::memcpy(g_lentParts.bytes, PartsAt(stable, i), kCustomizationSize);
+            g_lentParts.index = i;
+            g_lentParts.lent = true;
+            PartsAt(stable, i)[kCustomizationHandle] = 0xFF;
+            Log("customizations are full, lending %d (%s)", i, wanted == kUnused ? "no car uses it" : "of a bonus car");
+            return true;
+        }
+    }
+    return false;
+}
+
+// The challenge car is gone, and its customization was the only free one, so the place is free again.
+void ReturnParts() {
+    if (!g_lentParts.lent) return;
+    g_lentParts.lent = false;
+    std::memcpy(PartsAt(Stable(0), g_lentParts.index), g_lentParts.bytes, kCustomizationSize);
+    Log("put back customization %d", g_lentParts.index);
+}
+
+// All Challenge Series presets share a placeholder front end key, so their record would show "temp" as its name and
+// logo. Take the key of the Stock record of the same vehicle instead, which is what the car shows in the Stock list.
+void UseStockFrontEndKey(void* stable, void* rec) {
+    uint32_t& feKey = At<uint32_t>(rec, kRecFEKey);
+    const uint32_t vehicle = At<uint32_t>(rec, kRecVehicle);
+    for (int i = 0; i < kCarRecords; ++i) {
+        uint8_t* other = RecordAt(stable, i);
+        if (other == rec || At<uint32_t>(other, kRecHandle) == kInvalidHandle) continue;
+        if (At<uint32_t>(other, kRecVehicle) == vehicle && (At<uint32_t>(other, kRecFilter) & kListStock)) {
+            Log("front end key %08X -> %08X (stock record)", feKey, At<uint32_t>(other, kRecFEKey));
+            feKey = At<uint32_t>(other, kRecFEKey);
+            return;
+        }
+    }
+    Log("no stock record for vehicle %08X, keeping front end key %08X", vehicle, feKey);
+}
+
+// The car select lists records of the player's car stable, so the challenge car needs one. Uses the record that is there
+// already, or makes one. Returns false when there is no room.
+bool PlaceEventCar() {
+    void* stable = Stable(0);
+    if (CarRecord(stable, s.handle)) return true;
+    auto create = [&]() {
+        void* r = reinterpret_cast<void*(__thiscall*)(void*, const char*)>(kCreatePresetCar)(stable, s.preset);
+        reinterpret_cast<void(__cdecl*)()>(kUpgradesFlush)();
+        return r;
+    };
+    void* rec = create();
+    if (!rec) {
+        const bool lentRecord = LendHiddenRecord(stable), lentParts = LendParts(stable);
+        if (lentRecord || lentParts) rec = create();
+        if (!rec) {
+            ReturnParts();
+            ReturnHiddenRecord();
+            return false;
+        }
+    }
+    s.ownRecord = true;
+    UseStockFrontEndKey(stable, rec);
+    return true;
+}
+
+// Removes the challenge car record this mod made. Nothing may use it any more.
+void RemoveEventCar() {
+    if (!s.ownRecord) return;
+    s.ownRecord = false;
     bool ok = reinterpret_cast<bool(__thiscall*)(void*, uint32_t, uint32_t, bool)>(kDeleteCar)(Stable(0), s.handle, kListPreset, false);
     Log("removed the challenge car record %08X: %d", s.handle, ok);
+    ReturnParts();
     ReturnHiddenRecord();
+}
+
+void RemoveLeftEventCar() {
+    if (!s.removePending) return;
+    s.removePending = false;
+    RemoveEventCar();
 }
 
 uint32_t List(void* screen) { return At<uint32_t>(screen, kFilter) & 0xFFFF; }
 void SetList(void* screen, uint32_t list) { At<uint32_t>(screen, kFilter) = (At<uint32_t>(screen, kFilter) & 0xFFFF0000) | list; }
 
-// The list handles and filter bits both have Stock, Career, My Cars and Bonus in this order.
-bool IsCarInList(uint32_t handle, int list) {
-    if (handle == kInvalidHandle) return false;
-    void* rec = CarRecord(Stable(0), handle);
-    return rec && (At<uint32_t>(rec, kRecFilter) & (1u << list));
+// The last car of one of the game's lists, as the screen knows it.
+uint32_t& ListCar(void* screen, int i) { return (&At<uint32_t>(screen, kListHandles))[kLists[i].handle]; }
+
+// The Debug list can be switched off, and some edited saves have no cars in it.
+bool IsListShown(uint32_t list) {
+    if (list != kListDebug) return true;
+    return g_debugCars && reinterpret_cast<int(__thiscall*)(void*, uint32_t)>(kGetNumCars)(Stable(0), kAllRegions | kListDebug) > 0;
 }
 
 // Makes a car the last one of its list.
 void RememberCar(uint32_t handle) {
     for (int i = 0; i < kGameLists; ++i) {
-        if (!IsCarInList(handle, i)) continue;
+        if (!IsCarInList(handle, kLists[i].filter)) continue;
         g_last.cars[i] = handle;
         return;
     }
@@ -288,14 +428,12 @@ void RememberCar(uint32_t handle) {
 // Gives a new car select screen the last car of each list. Cars that were sold or deleted since are left out.
 void RestoreListCars(void* screen) {
     for (int i = 0; i < kGameLists; ++i)
-        if (IsCarInList(g_last.cars[i], i)) (&At<uint32_t>(screen, kListHandles))[i] = g_last.cars[i];
+        if (IsCarInList(g_last.cars[i], kLists[i].filter)) ListCar(screen, i) = g_last.cars[i];
 }
 
 void SaveListCars(void* screen) {
-    for (int i = 0; i < kGameLists; ++i) {
-        const uint32_t handle = (&At<uint32_t>(screen, kListHandles))[i];
-        if (handle != kInvalidHandle && !(s.ownRecord && handle == s.handle)) g_last.cars[i] = handle;
-    }
+    for (int i = 0; i < kGameLists; ++i)
+        if (IsCarInList(ListCar(screen, i), kLists[i].filter)) g_last.cars[i] = ListCar(screen, i);
 }
 
 uint32_t& GameMode() { return At<uint32_t>(FEDatabase(), kGameMode); }
@@ -328,29 +466,13 @@ using NotifyFn = void(__fastcall*)(void*, void*, uint32_t, void*, uint32_t, uint
 using ThisFn = void(__fastcall*)(void*, void*);
 using IntFn = void(__fastcall*)(void*, void*, int);
 using CarTypeFn = const char*(__fastcall*)(void*, void*);
+using SaveFn = void(__fastcall*)(void*, void*, void*, int);
 
 NotifyFn oChallengeNotify, oCarSelectNotify;
 ThisFn oChallengeSetup, oCarSelectSetup, oRefreshCarList, oRefreshHeader, oCarSelectDtor;
 IntFn oScrollLists, oCommitStartRace;
 CarTypeFn oGetPlayerCarType;
-
-// All Challenge Series presets share a placeholder front end key, so their record would show "temp" as its name and
-// logo. Take the key of the Stock record of the same vehicle instead, which is what the car shows in the Stock list.
-void UseStockFrontEndKey(void* stable, void* rec) {
-    uint32_t& feKey = At<uint32_t>(rec, kRecFEKey);
-    const uint32_t vehicle = At<uint32_t>(rec, kRecVehicle);
-    auto* records = static_cast<uint8_t*>(stable);
-    for (int i = 0; i < kCarRecords; ++i) {
-        uint8_t* other = records + i * kCarRecordSize;
-        if (other == rec || At<uint32_t>(other, kRecHandle) == kInvalidHandle) continue;
-        if (At<uint32_t>(other, kRecVehicle) == vehicle && (At<uint32_t>(other, kRecFilter) & kListStock)) {
-            Log("front end key %08X -> %08X (stock record)", feKey, At<uint32_t>(other, kRecFEKey));
-            feKey = At<uint32_t>(other, kRecFEKey);
-            return;
-        }
-    }
-    Log("no stock record for vehicle %08X, keeping front end key %08X", vehicle, feKey);
-}
+SaveFn oSaveProfile;
 
 // An event was picked, or "Race this event?" was answered with yes. Open the car select instead of starting the race.
 // Returns false when the game should go on as usual.
@@ -366,28 +488,16 @@ bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t 
         Log("preset %s not found, keeping the game's flow", preset);
         return false;
     }
-    RemoveOwnRecord();  // left over from an earlier visit (should not happen)
+    if (strlen(preset) >= sizeof s.preset) return false;
+    RemoveLeftEventCar();  // from an earlier visit (should not happen)
 
-    // The car select lists records of the player's car stable, so the challenge car needs one.
-    void* stable = Stable(0);
-    bool own = false;
-    if (!CarRecord(stable, handle)) {
-        auto create = [&]() {
-            void* r = reinterpret_cast<void*(__thiscall*)(void*, const char*)>(kCreatePresetCar)(stable, preset);
-            reinterpret_cast<void(__cdecl*)()>(kUpgradesFlush)();
-            return r;
-        };
-        void* rec = create();
-        if (!rec && LendHiddenRecord(stable)) {
-            rec = create();
-            if (!rec) ReturnHiddenRecord();
-        }
-        if (!rec) {
-            Log("no free car record for %s, keeping the game's flow", preset);
-            return false;
-        }
-        own = true;
-        UseStockFrontEndKey(stable, rec);
+    uint32_t* slot = QuickRaceSlot(0);
+    s.savedCar = *slot;
+    s.handle = handle;
+    strcpy_s(s.preset, preset);
+    if (!PlaceEventCar()) {
+        Log("no free car record for %s, keeping the game's flow", preset);
+        return false;
     }
 
     // From here on this is what the game does before it starts the race.
@@ -399,19 +509,15 @@ bool OpenCarSelect(void* screen, uint32_t msg, void* obj, uint32_t p1, uint32_t 
     reinterpret_cast<void(__thiscall*)(void*, void*)>(kFreeCustomRace)(RaceDatabase(), custom);
 
     s.active = true;
-    s.handle = handle;
-    s.ownRecord = own;
     s.eventHash = EventHash(race);
     s.useOwnCar = false;
-    uint32_t* slot = QuickRaceSlot(0);
-    s.savedCar = *slot;
     if (s.savedCar != g_last.customRaceCar) {  // changed since the last visit, so it is the latest choice of its list
         RememberCar(s.savedCar);
         g_last.customRaceCar = s.savedCar;
     }
     *slot = handle;  // the car select starts on the challenge car
     At<uint32_t>(kForceCar) = kInvalidHandle;
-    Log("event %08X, car %s (%08X, own record %d), custom race car was %08X", s.eventHash, preset, handle, own, s.savedCar);
+    Log("event %08X, car %s (%08X, own record %d), custom race car was %08X", s.eventHash, preset, handle, s.ownRecord, s.savedCar);
     QueueSwitch("Car_Select.fng");
     return true;
 }
@@ -459,6 +565,7 @@ void __fastcall ChallengeSetup(void* screen, void* edx) {
         *QuickRaceSlot(0) = s.savedCar;
         LeaveCarSelect();
     }
+    EndDebugRace();
     oChallengeSetup(screen, edx);
     SelectLastEvent(screen);
 }
@@ -470,12 +577,20 @@ void __fastcall CarSelectSetup(void* screen, void* edx) {
         LeaveCarSelect();
     }
     if (s.active) SwitchToQuickRaceMode();
+    else EndDebugRace();  // Custom Race starts on its own car
+    const uint32_t forced = At<uint32_t>(kForceCar);  // the car to select, when the showcase was closed
     oCarSelectSetup(screen, edx);
     if (!s.active) return;
     s.screen = screen;
     RestoreListCars(screen);
     if (*QuickRaceSlot(At<int>(screen, kPlayerNum)) == s.handle) {
         SetList(screen, kListChallenge);
+        RefreshCarList(screen);
+        RefreshHeader(screen);
+    } else if (forced == kCareerStartHandle) {
+        // The game opens the list of the car, except for this one. It goes to Stock and selects another car.
+        SetList(screen, kListDebug);
+        At<uint32_t>(kForceCar) = forced;
         RefreshCarList(screen);
         RefreshHeader(screen);
     }
@@ -520,21 +635,33 @@ void __fastcall CarSelectScrollLists(void* screen, void* edx, int dir) {
         oScrollLists(screen, edx, dir);
         return;
     }
-    constexpr int n = sizeof kListCycle / sizeof kListCycle[0];
-    int i = 0;
-    for (int k = 0; k < n; k++)
-        if (kListCycle[k] == List(screen)) i = k;
-    if (dir == 1) i = (i + 1) % n;
-    else if (dir == -1) i = (i + n - 1) % n;
-    SetList(screen, kListCycle[i]);
+    if (dir != 1 && dir != -1) return;
+    constexpr int n = kGameLists + 1;
+    int i = 0;  // 0 = the Challenge Series list, otherwise kLists[i - 1]
+    for (int k = 0; k < kGameLists; ++k)
+        if (kLists[k].filter == List(screen)) i = k + 1;
+    uint32_t* slot = QuickRaceSlot(At<int>(screen, kPlayerNum));
+    if (i == 0) {  // from here on nothing uses the challenge car
+        *slot = s.savedCar;
+        RemoveEventCar();
+        for (int k = 0; k < kGameLists; ++k)  // the last car of a list may have been the lent one
+            if (ListCar(screen, k) == kInvalidHandle && IsCarInList(g_last.cars[k], kLists[k].filter)) ListCar(screen, k) = g_last.cars[k];
+    }
+    do i = (i + dir + n) % n;
+    while (i > 0 && !IsListShown(kLists[i - 1].filter));
+    if (i == 0) {
+        const uint32_t car = *slot;
+        *slot = s.handle;
+        if (!PlaceEventCar()) {  // should not happen: there was room for it when the screen opened
+            Log("no free car record for %s, leaving out its list", s.preset);
+            *slot = car;
+            i = dir == 1 ? 1 : (IsListShown(kLists[kGameLists - 1].filter) ? kGameLists : kGameLists - 1);
+        }
+    }
+    SetList(screen, i == 0 ? kListChallenge : kLists[i - 1].filter);
     // A list starts on its last car or on the Custom Race car, whichever comes first in it. Make both the last car. A
     // list without one starts on the earlier Custom Race car when it has that, and on its first car otherwise.
-    uint32_t* slot = QuickRaceSlot(At<int>(screen, kPlayerNum));
-    if (i > 0) {  // the cycle has the game's lists in their order, after the Challenge Series list
-        const uint32_t last = (&At<uint32_t>(screen, kListHandles))[i - 1];
-        if (last != kInvalidHandle) *slot = last;
-        else if (*slot == s.handle) *slot = s.savedCar;
-    }
+    if (i > 0 && ListCar(screen, i - 1) != kInvalidHandle) *slot = ListCar(screen, i - 1);
     RefreshCarList(screen);
     RefreshHeader(screen);
 }
@@ -576,6 +703,7 @@ void __fastcall CarSelectCommitStartRace(void* screen, void* edx, int allowError
             // when the event names no car.
             s.useOwnCar = true;
             s.overrideEvent = s.eventHash;
+            if (IsCarInList(handle, kListDebug)) g_debugRace = {QuickRaceSlot(At<int>(screen, kPlayerNum)), handle, s.savedCar};
         }
         Log("start event %08X with %08X (own car %d)", s.eventHash, handle, s.useOwnCar);
         LeaveCarSelect();
@@ -590,19 +718,35 @@ void __fastcall CarSelectDtor(void* screen, void* edx) {
     if (screen == s.screen) {
         SaveListCars(screen);
         s.screen = nullptr;
-        Log("last cars: stock %08X, career %08X, my cars %08X, bonus %08X", g_last.cars[0], g_last.cars[1], g_last.cars[2],
-            g_last.cars[3]);
+        Log("last cars: stock %08X, career %08X, my cars %08X, bonus %08X, debug %08X", g_last.cars[0], g_last.cars[1],
+            g_last.cars[2], g_last.cars[3], g_last.cars[4]);
     }
     oCarSelectDtor(screen, edx);
-    RemoveOwnRecord();  // nothing on the screen uses the record any more
+    RemoveLeftEventCar();  // nothing on the screen uses the record any more
 }
 
 // Only QuickGame::CreateCars calls this, while the race loads. The front end is gone by then, so the record can go
 // before anything saves the profile. Returning no car makes the game take the Custom Race car.
 const char* __fastcall GetPlayerCarType(void* race, void* edx) {
-    RemoveOwnRecord();
+    RemoveLeftEventCar();
     if (s.useOwnCar && race && EventHash(race) == s.overrideEvent) return nullptr;
     return oGetPlayerCarType(race, edx);
+}
+
+// The game writes the profile. Nothing this mod put there for a while may get into it: the challenge car record and the
+// Custom Race car it stands in for. (Stance Enhancer and Stable Extension hook UserProfile::SaveToBuffer, so don't.)
+void __fastcall SaveProfile(void* database, void* edx, void* buffer, int size) {
+    uint32_t* slot = s.active ? QuickRaceSlot(0) : g_debugRace.slot;
+    const uint32_t before = s.active ? s.savedCar : g_debugRace.before;
+    const uint32_t car = slot ? *slot : 0;
+    const bool swap = s.active || IsDebugRaceCar();
+    const bool placed = s.ownRecord;
+    if (swap) *slot = before;
+    if (placed) RemoveEventCar();
+    oSaveProfile(database, edx, buffer, size);
+    if (placed) PlaceEventCar();
+    if (swap) *slot = car;
+    if (swap || placed) Log("profile written with custom race car %08X instead of %08X", before, car);
 }
 
 // ---- setup ----
@@ -621,6 +765,7 @@ constexpr Prologue kPrologues[] = {
     {kCommitStartRace, "\xE8\x1B\x33\xD7\xFF"},
     {kCarSelectDtor, "\x6A\xFF\x68\x13\x36"},
     {kGetPlayerCarType, "\x56\x8B\xF1\x8B\x46"},
+    {kSaveProfile, "\x8B\x49\x10\xE9\xB8"},
 };
 
 bool IsSupportedExe() {
@@ -645,7 +790,7 @@ template <class T> bool Hook(uintptr_t at, void* detour, T* original, const char
 
 void Install() {
     LoadSettings();
-    Log("NFSMW Challenge Car Select, enabled %d, skip confirm %d", g_enabled, g_skipConfirm);
+    Log("NFSMW Challenge Car Select, enabled %d, skip confirm %d, debug cars %d", g_enabled, g_skipConfirm, g_debugCars);
     if (!g_enabled) return;
     if (!IsSupportedExe()) {
         Log("not speed.exe 1.3, doing nothing");
@@ -661,7 +806,8 @@ void Install() {
               Hook(kRefreshHeader, &CarSelectRefreshHeader, &oRefreshHeader, "UIQRCarSelect::RefreshHeader") &&
               Hook(kCommitStartRace, &CarSelectCommitStartRace, &oCommitStartRace, "UIQRCarSelect::CommitChangeStartRace") &&
               Hook(kCarSelectDtor, &CarSelectDtor, &oCarSelectDtor, "UIQRCarSelect::~UIQRCarSelect") &&
-              Hook(kGetPlayerCarType, &GetPlayerCarType, &oGetPlayerCarType, "GRaceParameters::GetPlayerCarType");
+              Hook(kGetPlayerCarType, &GetPlayerCarType, &oGetPlayerCarType, "GRaceParameters::GetPlayerCarType") &&
+              Hook(kSaveProfile, &SaveProfile, &oSaveProfile, "cFrontendDatabase::SaveUserProfileToBuffer");
     if (!ok || MH_EnableHook(MH_ALL_HOOKS) != MH_OK) {
         MH_Uninitialize();
         Log("not installed");
